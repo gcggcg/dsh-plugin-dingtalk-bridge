@@ -21,7 +21,7 @@ import { buildSuggestPrompt, generateSuggestion, formatClock } from './suggest.j
 
 export const ROUTE_PREFIX = '/api/dingtalk-bridge'
 /** 每次改动宿主行为就换个标记：界面与 http-debug.log 都会带上，用来确认「跑的是新代码」。 */
-export const HOST_BUILD = '0.4.9-20261126T1055'
+export const HOST_BUILD = '0.5.0-20261214T1115'
 
 /** 私信（单聊）全部消息。 */
 const O2O_KEY = 'user_im_message_receive_o2o_all'
@@ -399,6 +399,9 @@ export class DingTalkBridgeService {
       profiles: [],
       // 「还没登录钉钉」的提示。和 tool.ok 分开：没登录不是 dws 坏了。
       loginNotice: '',
+      // 勿扰名单：[{ name, at }]。名单里的私信只收不回（只影响私信，不影响群 @）。
+      dnd: [],
+      dndNotice: '',
     }
 
     this.tool = { ok: false, version: '', error: '', checkedAt: 0 }
@@ -2122,6 +2125,41 @@ export class DingTalkBridgeService {
     return String(record.senderId ?? '') !== '' && String(record.conversationId ?? '') !== ''
   }
 
+  /**
+   * 这条消息的发送人是否在勿扰名单里。
+   * 只对私信生效：群里的 @ 消息不按人名屏蔽（同一个名字在群里可能是同事，也可能只是昵称）。
+   * 名字按去空格、忽略大小写比较；也允许直接粘贴 openDingTalkId。
+   */
+  isDndRecord(record) {
+    if (!record || record.kind === 'group') return false
+    const list = Array.isArray(this.state.dnd) ? this.state.dnd : []
+    if (list.length === 0) return false
+    const sender = String(record.sender ?? '').trim().toLowerCase()
+    const senderId = String(record.senderId ?? '').trim().toLowerCase()
+    return list.some((entry) => {
+      const name = String((entry && entry.name) ?? entry ?? '').trim().toLowerCase()
+      if (name === '') return false
+      return (sender !== '' && name === sender) || (senderId !== '' && name === senderId)
+    })
+  }
+
+  /** 去掉重复、空值并统一成 [{ name, at }]。 */
+  normalizeDnd(input) {
+    const seen = new Set()
+    const list = []
+    for (const entry of Array.isArray(input) ? input : []) {
+      const raw = typeof entry === 'string' ? entry : String((entry && entry.name) ?? '')
+      const name = raw.trim()
+      if (name === '') continue
+      const key = name.toLowerCase()
+      if (seen.has(key)) continue
+      seen.add(key)
+      list.push({ name, at: Number(entry && entry.at) || Date.now() })
+      if (list.length >= 50) break
+    }
+    return list
+  }
+
   /** 关闭自动回复时，把还在排队/生成中的消息标记为「自动回复已取消」，稍后不会补发。 */  cancelPendingAutoReplies() {
     let touched = 0
     for (const record of this.state.messages) {
@@ -2287,6 +2325,18 @@ export class DingTalkBridgeService {
         auto,
       }
       record.status = 'failed'
+      this.broadcast()
+      await this.saveState().catch(() => {})
+      return false
+    }
+
+    // 勿扰名单里的私信只收不回：建议照常生成（方便人工回），但绝不自动发送。
+    if (auto && this.isDndRecord(record)) {
+      record.status = 'suggested'
+      record.reply = null
+      record.needsHuman = false
+      record.dndSkipped = true
+      this.state.dndNotice = `${record.sender} 在勿扰名单里，本次只接收、不自动回复`
       this.broadcast()
       await this.saveState().catch(() => {})
       return false
@@ -2709,6 +2759,39 @@ export class DingTalkBridgeService {
         return { ok: true }
       }
 
+      // 勿扰名单：名单里的私信只接收、不自动回复（群 @ 不受影响）。
+      case 'add-dnd': {
+        const name = String(payload.name ?? '').trim()
+        if (name === '') return { ok: false, error: '请输入要屏蔽的用户名' }
+        if (name.length > 64) return { ok: false, error: '用户名太长（最多 64 个字符）' }
+        const list = this.normalizeDnd(this.state.dnd)
+        if (list.some((item) => item.name.toLowerCase() === name.toLowerCase())) {
+          return { ok: false, error: `${name} 已经在勿扰名单里` }
+        }
+        if (list.length >= 50) return { ok: false, error: '勿扰名单最多 50 个，请先删掉一些' }
+        list.push({ name, at: Date.now() })
+        this.state.dnd = list
+        this.broadcast()
+        await this.saveState()
+        return { ok: true }
+      }
+
+      case 'remove-dnd': {
+        const name = String(payload.name ?? '').trim().toLowerCase()
+        if (name === '') return { ok: false, error: '缺少用户名' }
+        this.state.dnd = this.normalizeDnd(this.state.dnd).filter((item) => item.name.toLowerCase() !== name)
+        this.broadcast()
+        await this.saveState()
+        return { ok: true }
+      }
+
+      case 'clear-dnd': {
+        this.state.dnd = []
+        this.broadcast()
+        await this.saveState()
+        return { ok: true }
+      }
+
       case 'clear-inbox': {
         this.state.messages = []
         this.state.inboxNotice = '收件箱已清空'
@@ -2860,6 +2943,7 @@ export class DingTalkBridgeService {
         error: item.error,
         quoted: item.quoted,
         autoCancelled: Boolean(item.autoCancelled),
+        dndSkipped: Boolean(item.dndSkipped),
         sendAttempts: Number(item.sendAttempts) || 0,
         images: (Array.isArray(item.images) ? item.images : []).map((image, index) => ({
           index,
@@ -2879,6 +2963,8 @@ export class DingTalkBridgeService {
       })) : [],
       lastError: this.lastError ?? '',
       inboxNotice: String(this.state.inboxNotice ?? ''),
+      dnd: this.normalizeDnd(this.state.dnd),
+      dndNotice: String(this.state.dndNotice ?? ''),
       serverTime: Date.now(),
     }
   }
@@ -2948,6 +3034,8 @@ export class DingTalkBridgeService {
         }
         // 恢复每个来源的滑动窗口；老存档没有这一段，就等新消息进来再重建。
         this.restoreWindows(payload.windows)
+        // 勿扰名单：老存档没有这一段就保持空名单。
+        if (Array.isArray(payload.dnd)) this.state.dnd = this.normalizeDnd(payload.dnd)
       }
     } catch {
       // 首次运行或文件损坏：使用默认状态。
@@ -2969,6 +3057,7 @@ export class DingTalkBridgeService {
       titles: Object.fromEntries([...this.titleCache.entries()].filter(([, value]) => value !== '')),
       messages: this.state.messages.slice(0, this.config.maxInbox),
       windows: this.windowSnapshot(),
+      dnd: this.normalizeDnd(this.state.dnd),
       savedAt: Date.now(),
     }
 

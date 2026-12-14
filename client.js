@@ -24,7 +24,7 @@ window.__ModuleLoader__.load({
     const POLL_MS = 5000
     const SOFT_POLL_MS = 30000
     // 与 package.json 的 version 保持一致：宿主上报的 build 前缀对不上，说明 DSH 还在跑旧宿主代码。
-    const CLIENT_BUILD = '0.4.9'
+    const CLIENT_BUILD = '0.5.0'
     // 源码仓库（GitHub）：Star 与 Issue 入口都指向这里
     const REPO_URL = 'https://github.com/gcggcg/dsh-plugin-dingtalk-bridge'
     const ISSUES_URL = `${REPO_URL}/issues`
@@ -294,6 +294,13 @@ window.__ModuleLoader__.load({
 .dsh-dt-kv{display:grid;grid-template-columns:150px 1fr;gap:8px 14px;font-size:12.5px;margin-top:12px}
 .dsh-dt-kv dt{color:${C.sub}}
 .dsh-dt-kv dd{margin:0;color:${C.text};word-break:break-word;overflow-wrap:anywhere}
+.dsh-dt-dndlist{display:flex;flex-wrap:wrap;gap:6px;margin-top:10px}
+.dsh-dt-dndchip{display:inline-flex;align-items:center;gap:5px;padding:3px 4px 3px 9px;border-radius:999px;
+  border:1px solid ${C.border2};background:${C.layer2};font-size:11.5px;color:${C.text};max-width:100%}
+.dsh-dt-dndchip>span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:180px}
+.dsh-dt-dndchip>button{appearance:none;border:0;background:transparent;color:${C.sub};cursor:pointer;
+  font:inherit;font-size:13px;line-height:1;padding:2px 5px;border-radius:999px}
+.dsh-dt-dndchip>button:hover{background:${C.border1};color:${C.error}}
 @keyframes dsh-dt-pulse{0%,100%{opacity:1}50%{opacity:.4}}
 @keyframes dsh-dt-fade{from{opacity:0}to{opacity:1}}
 @keyframes dsh-dt-rise{from{opacity:0;transform:translateY(10px) scale(.99)}to{opacity:1;transform:none}}
@@ -928,6 +935,14 @@ window.__ModuleLoader__.load({
             )
           : null,
 
+        message.dndSkipped && !replied
+          ? h(
+              'div',
+              { className: 'dsh-dt-hint', 'data-dnd-skip': '1', style: { color: C.warn, marginTop: 8 } },
+              `🔕 ${message.sender} 在勿扰名单里：本条只接收、未自动回复（需要的话可以手动发下面这条建议）`,
+            )
+          : null,
+
         message.error && !(message.reply && message.reply.ok === false)
           ? h('div', { className: 'dsh-dt-hint', style: { color: C.error, marginTop: 8 } }, `⚠ ${message.error}`)
           : null,
@@ -1086,6 +1101,10 @@ window.__ModuleLoader__.load({
       [
         '连续多条',
         '对方要求「连发几条」时，AI 会把回复拆成 2~5 条短消息依次发出（每条之间隔 0.6 秒）；建议提示行会显示「将分 N 条依次发送」，发出的气泡按 1/2/3 编号列出。自己输入时用换行分隔也能拆成多条。上限与间隔可用 multiSendMax / multiSendDelayMs 调整，multiSend 关闭后永远只发一条。',
+      ],
+      [
+        '勿扰名单',
+        '设置页可维护一份私信勿扰名单（输入对方昵称回车添加，点 × 移除）。开启自动回复后，名单里的人发来私信只收进收件箱、不自动回复，消息卡片会标「🔕 只接收」；群 @ 不受名单影响，建议回复仍会生成，需要时可以手动发。',
       ],
       [
         '图片消息',
@@ -2469,6 +2488,20 @@ window.__ModuleLoader__.load({
     function SettingsCard() {
       const { state, error } = useBridge()
       const [installBusy, setInstallBusy] = useState('')
+      const [dndDraft, setDndDraft] = useState('')
+      const [dndError, setDndError] = useState('')
+      const dndList = state && Array.isArray(state.dnd) ? state.dnd : []
+      const submitDnd = async () => {
+        const name = String(dndDraft || '').trim()
+        if (name === '') return
+        const result = await postAction({ type: 'add-dnd', name })
+        if (result && result.ok === false) {
+          setDndError(result.error || '添加失败')
+          return
+        }
+        setDndDraft('')
+        setDndError('')
+      }
       const install = (state && state.install) || null
       const installStatus = (install && install.status) || 'unknown'
       const installUpdate = install && install.updateAvailable ? install.latestVersion : ''
@@ -2534,6 +2567,17 @@ window.__ModuleLoader__.load({
         [
           '群 @ 回复',
           state ? (state.groupReplyAt === false ? '已关闭（群回复不再 @ 发送人）' : '已开启（群回复先 @ 回发送人）') : '—',
+        ],
+        [
+          '勿扰名单',
+          state
+            ? dndList.length === 0
+              ? '未设置（名单里的私信只收不回）'
+              : `${dndList.length} 个：${dndList
+                  .slice(0, 6)
+                  .map((item) => item.name)
+                  .join('、')}${dndList.length > 6 ? ` 等 ${dndList.length} 个` : ''}`
+            : '—',
         ],
         [
           '连续多条',
@@ -2619,6 +2663,69 @@ window.__ModuleLoader__.load({
           rows.map(([key, value]) =>
             h('div', { key, style: { display: 'contents' } }, h('dt', null, key), h('dd', null, value)),
           ),
+        ),
+        // 勿扰名单：名单里的私信只收不回（群 @ 不受影响），改动即时保存到本地。
+        h(
+          'div',
+          { className: 'dsh-dt-dnd', style: { marginTop: 16 } },
+          h('div', { style: { fontSize: 12.5, fontWeight: 650 } }, '勿扰名单'),
+          h(
+            'div',
+            { style: { fontSize: 11.5, color: C.sub, marginTop: 4, lineHeight: 1.6 } },
+            '名单里的用户发来私信时只收进收件箱、不自动回复（群 @ 不受影响）。填对方的钉钉昵称，回车或点「添加到勿扰名单」。',
+          ),
+          h(
+            'div',
+            { style: { display: 'flex', gap: 8, marginTop: 8, flexWrap: 'wrap', alignItems: 'center' } },
+            h(
+              'div',
+              { className: 'dsh-dt-search', style: { flex: '1 1 200px', maxWidth: 320 } },
+              h('input', {
+                value: dndDraft,
+                placeholder: '输入用户名，例如 张三',
+                maxLength: 64,
+                onChange: (event) => {
+                  setDndDraft(event.target.value)
+                  setDndError('')
+                },
+                onKeyDown: (event) => {
+                  if (event.key === 'Enter') submitDnd()
+                },
+                'aria-label': '勿扰名单用户名',
+              }),
+            ),
+            h(
+              Button,
+              { size: 'sm', variant: 'primary', disabled: String(dndDraft || '').trim() === '', onClick: submitDnd },
+              '添加到勿扰名单',
+            ),
+            dndList.length > 0
+              ? h(Button, { size: 'sm', onClick: () => postAction({ type: 'clear-dnd' }) }, '清空名单')
+              : null,
+          ),
+          dndError ? h('div', { style: { fontSize: 11.5, color: C.error, marginTop: 6 } }, dndError) : null,
+          dndList.length > 0
+            ? h(
+                'div',
+                { className: 'dsh-dt-dndlist' },
+                dndList.map((item) =>
+                  h(
+                    'span',
+                    { key: item.name, className: 'dsh-dt-dndchip' },
+                    h('span', null, item.name),
+                    h(
+                      'button',
+                      {
+                        type: 'button',
+                        title: `从勿扰名单移除 ${item.name}`,
+                        onClick: () => postAction({ type: 'remove-dnd', name: item.name }),
+                      },
+                      '×',
+                    ),
+                  ),
+                ),
+              )
+            : null,
         ),
         error
           ? h('div', { style: { fontSize: 12, color: C.error, marginTop: 10 } }, `连接提示：${error}`)

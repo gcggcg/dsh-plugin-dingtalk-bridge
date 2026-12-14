@@ -1708,3 +1708,97 @@ test('喂给模型的条数跟着滑动窗口走，旧的 contextMessages 不再
     ['第 3 句'],
   )
 })
+
+// ------------------------------------------------------------------ 勿扰名单
+
+test('add-dnd / remove-dnd / clear-dnd 维护名单（去重、落盘、读档恢复）', async () => {
+  const home = await useFreshHome()
+  const ctx = makeCtx()
+  const service = new DingTalkBridgeService(ctx, { autoSuggest: false, autoReply: false })
+
+  assert.equal((await service.handleAction(ctx, { type: 'add-dnd', name: '   ' })).ok, false)
+  assert.equal((await service.handleAction(ctx, { type: 'add-dnd', name: ' 李四 ' })).ok, true)
+  // 去重：大小写和空格都不敏感
+  assert.equal((await service.handleAction(ctx, { type: 'add-dnd', name: '李四' })).ok, false)
+  assert.equal((await service.handleAction(ctx, { type: 'add-dnd', name: 'Wang Wu' })).ok, true)
+  assert.equal((await service.handleAction(ctx, { type: 'add-dnd', name: 'wang wu' })).ok, false)
+
+  let snap = service.snapshot()
+  assert.deepEqual(snap.dnd.map((item) => item.name), ['李四', 'Wang Wu'])
+
+  // 落盘
+  const file = join(home, 'integrations', 'dingtalk-bridge', 'state.json')
+  const saved = JSON.parse(await readFile(file, 'utf8'))
+  assert.deepEqual(saved.dnd.map((item) => item.name), ['李四', 'Wang Wu'])
+
+  // 读档
+  const again = new DingTalkBridgeService(makeCtx(), { autoSuggest: false, autoReply: false })
+  await again.loadState()
+  assert.deepEqual(again.snapshot().dnd.map((item) => item.name), ['李四', 'Wang Wu'])
+
+  assert.equal((await service.handleAction(ctx, { type: 'remove-dnd', name: 'wang wu' })).ok, true)
+  assert.deepEqual(service.snapshot().dnd.map((item) => item.name), ['李四'])
+  assert.equal((await service.handleAction(ctx, { type: 'clear-dnd' })).ok, true)
+  assert.deepEqual(service.snapshot().dnd, [])
+})
+
+test('isDndRecord 只拦名单里的私信，群消息不受影响', () => {
+  const service = new DingTalkBridgeService(makeCtx(), { autoSuggest: false, autoReply: false })
+  service.state.dnd = [{ name: '李四', at: 1 }, { name: 'Wang Wu', at: 2 }, { name: 'open-id-1', at: 3 }]
+
+  assert.equal(service.isDndRecord({ kind: 'dm', sender: ' 李四 ', senderId: 'x' }), true)
+  assert.equal(service.isDndRecord({ kind: 'dm', sender: 'wang wu', senderId: 'y' }), true)
+  // 直接粘贴 openDingTalkId 也能匹配
+  assert.equal(service.isDndRecord({ kind: 'dm', sender: '赵六', senderId: 'open-id-1' }), true)
+  assert.equal(service.isDndRecord({ kind: 'dm', sender: '赵六', senderId: 'z' }), false)
+  // 群 @ 不按人名屏蔽
+  assert.equal(service.isDndRecord({ kind: 'group', sender: '李四', senderId: 'x' }), false)
+})
+
+test('deliver 对勿扰名单里的私信只接收、不自动发送', async () => {
+  await useFreshHome()
+  const service = new DingTalkBridgeService(makeCtx(), { autoSuggest: false, autoReply: true })
+  service.state.dnd = [{ name: '李四', at: 1 }]
+  service.state.autoReplyAt = 0
+
+  const record = {
+    id: 'msg-dnd-1',
+    kind: 'dm',
+    sender: '李四',
+    senderId: 'open-lisi',
+    text: '在吗',
+    at: Date.now(),
+    status: 'suggested',
+  }
+  service.state.messages = [record]
+
+  const ok = await service.deliver(record, '在的，请讲', { auto: true })
+  assert.equal(ok, false)
+  assert.equal(record.dndSkipped, true)
+  assert.equal(record.status, 'suggested')
+  assert.equal(record.reply, null)
+  // 建议保留，用户可以手动发
+  const snap = service.snapshot()
+  assert.equal(snap.messages[0].dndSkipped, true)
+  assert.match(snap.dndNotice, /勿扰/)
+})
+
+test('勿扰名单不影响群消息的自动回复', async () => {
+  await useFreshHome()
+  const service = new DingTalkBridgeService(makeCtx(), { autoSuggest: false, autoReply: true })
+  service.state.dnd = [{ name: '李四', at: 1 }]
+  service.state.autoReplyAt = 0
+
+  const record = {
+    id: 'msg-dnd-group',
+    kind: 'group',
+    sender: '李四',
+    senderId: 'open-lisi',
+    conversationId: 'cid-group',
+    text: '@我 看下这个',
+    at: Date.now(),
+    status: 'suggested',
+  }
+  // 群消息不会被勿扰名单拦下（这里只验证判定，不真的发出去）
+  assert.equal(service.isDndRecord(record), false)
+})
