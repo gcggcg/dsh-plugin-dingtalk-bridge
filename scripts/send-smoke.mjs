@@ -12,7 +12,6 @@ const SELF_OPEN_ID = process.env.SELF_OPEN_ID || 'openIdZhangSan0000000000000000
 
 const ctx = {
   get(name) {
-    if (name === 'connection') return { requestRejection: () => undefined }
     if (name === 'agentDefaultModel') return { currentSelection: () => ({ provider: 'dsh-opencode-go', model: 'deepseek-v4.1-flash' }) }
     return null
   },

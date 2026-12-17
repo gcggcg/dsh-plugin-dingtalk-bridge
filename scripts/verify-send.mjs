@@ -12,7 +12,6 @@ if (!conversationId) {
 
 const ctx = {
   get: (name) => {
-    if (name === 'connection') return { requestRejection: () => undefined };
     if (name === 'llm') return { stream: async function* () {} };
     if (name === 'agentDefaultModel') return { currentSelection: () => ({ provider: 'x', model: 'y' }) };
     return undefined;

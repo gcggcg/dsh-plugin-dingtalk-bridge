@@ -14,7 +14,6 @@ const cleanups = [];
 
 const fakeCtx = {
   get(name) {
-    if (name === 'connection') return { requestRejection: () => undefined };
     return undefined;
   },
   effect(factory) {

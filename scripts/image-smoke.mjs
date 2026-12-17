@@ -16,7 +16,6 @@ const { DingTalkBridgeService } = await import('../src/host/service.js')
 
 const ctx = {
   get(name) {
-    if (name === 'connection') return { requestRejection: () => undefined }
     if (name === 'agentDefaultModel') return { currentSelection: () => ({ provider: 'dsh-opencode-go', model: 'deepseek-v4.1-flash' }) }
     return null
   },

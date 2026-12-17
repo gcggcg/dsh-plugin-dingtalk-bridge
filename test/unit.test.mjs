@@ -10,6 +10,7 @@ import { DingTalkBridgeService, buildSendArgs, composeReplyBody, detectMessageKi
 import { buildSuggestPrompt, buildStreamOptions, cleanReply, parseSuggestion } from '../src/host/suggest.js'
 import { createLineReader, describeFailure, parseLooseJson } from '../src/host/dws.js'
 import { extractTarGz, tarballUrl } from '../src/host/dws-tar.js'
+import * as dingtalkBridgePlugin from '../index.js'
 
 const home = await mkdtemp(join(tmpdir(), 'dingtalk-bridge-test-'))
 process.env.DSH_HOME = home
@@ -31,14 +32,9 @@ async function useFreshHome() {
   return dir
 }
 
-function makeCtx({ rejection, llmText } = {}) {
+function makeCtx({ llmText } = {}) {
   return {
     get(name) {
-      if (name === 'connection') {
-        return {
-          requestRejection: () => (typeof rejection === 'function' ? rejection() : rejection),
-        }
-      }
       if (name === 'llm' && llmText !== undefined) {
         return {
           async *stream() {
@@ -53,6 +49,13 @@ function makeCtx({ rejection, llmText } = {}) {
       return null
     },
   }
+}
+
+const TEST_PEER = Object.freeze({ id: 'test-peer' })
+
+// 模拟 DSH WebServer 在路由准入通过后把存活 Peer 传给处理器。
+function dispatch(service, ctx, req, res, peer = TEST_PEER) {
+  return service.dispatchHttp(ctx, req, res, peer)
 }
 
 function makeRes() {
@@ -347,19 +350,56 @@ test('autoReply 开启且模型认为需人工时同样转人工', async () => {
 
 // ------------------------------------------------------------------ HTTP 层
 
-test('HTTP 路由拒绝未授权请求', async () => {
-  const service = new DingTalkBridgeService(makeCtx({ rejection: { status: 403 } }), {})
+test('HTTP 路由只接受宿主传入的 Peer，缺失时拒绝', async () => {
+  const service = new DingTalkBridgeService(makeCtx(), {})
   const res = makeRes()
-  await service.dispatchHttp(makeCtx({ rejection: { status: 403 } }), makeReq({ url: '/api/dingtalk-bridge/state' }), res)
-  assert.equal(res.statusCode, 403)
+  await service.dispatchHttp(makeCtx(), makeReq({ url: '/api/dingtalk-bridge/state' }), res, undefined)
+  assert.equal(res.statusCode, 401)
+  assert.equal(JSON.parse(res.body).ok, false)
+})
+
+test('index 注册需认证的路由，并把宿主传入的 Peer 透传给处理器', async () => {
+  await useFreshHome()
+  const routes = []
+  const ctx = {
+    get: () => null,
+    effect(fn, label) {
+      // Cordis 的 ctx.effect 会立即执行回调用以登记资源；这里只执行路由登记那一条，
+      // 不启动真实服务（避免测试期间拉起 dws 子进程）。
+      if (String(label ?? '').includes('http routes')) return fn()
+      return undefined
+    },
+    webServer: {
+      register(route) {
+        routes.push(route)
+        return () => {}
+      },
+    },
+  }
+  dingtalkBridgePlugin.apply(ctx, { autoSuggest: false })
+  assert.equal(routes.length, 1)
+  const route = routes[0]
+  assert.equal(route.kind, 'prefix')
+  assert.equal(route.path, '/api/dingtalk-bridge')
+  assert.equal(route.auth, 'required')
+  assert.equal(typeof route.handler, 'function')
+
+  const res = makeRes()
+  await route.handler(makeReq({ method: 'GET', url: '/api/dingtalk-bridge/state' }), res, TEST_PEER)
+  assert.equal(res.statusCode, 200)
+  assert.equal(JSON.parse(res.body).ok, true)
+
+  const denied = makeRes()
+  await route.handler(makeReq({ method: 'GET', url: '/api/dingtalk-bridge/state' }), denied, undefined)
+  assert.equal(denied.statusCode, 401)
 })
 
 test('HTTP /state 返回快照', async () => {
-  const ctx = makeCtx({ rejection: undefined })
+  const ctx = makeCtx()
   const service = new DingTalkBridgeService(ctx, { autoSuggest: false })
   service.ingest('profile-1', dmEvent({ event_id: 'e-http' }))
   const res = makeRes()
-  await service.dispatchHttp(ctx, makeReq({ url: '/api/dingtalk-bridge/state' }), res)
+  await dispatch(service, ctx, makeReq({ url: '/api/dingtalk-bridge/state' }), res)
   assert.equal(res.statusCode, 200)
   const payload = JSON.parse(res.body)
   assert.equal(payload.ok, true)
@@ -369,10 +409,10 @@ test('HTTP /state 返回快照', async () => {
 
 test('HTTP /action 切换自动回复开关并持久化', async () => {
   await useFreshHome()
-  const ctx = makeCtx({ rejection: undefined })
+  const ctx = makeCtx()
   const service = new DingTalkBridgeService(ctx, { autoReply: false })
   const res = makeRes()
-  await service.dispatchHttp(
+  await dispatch(service, 
     ctx,
     makeReq({
       method: 'POST',
@@ -391,10 +431,10 @@ test('HTTP /action 切换自动回复开关并持久化', async () => {
 })
 
 test('HTTP /action 未知类型返回失败', async () => {
-  const ctx = makeCtx({ rejection: undefined })
+  const ctx = makeCtx()
   const service = new DingTalkBridgeService(ctx, {})
   const res = makeRes()
-  await service.dispatchHttp(
+  await dispatch(service, 
     ctx,
     makeReq({ method: 'POST', url: '/api/dingtalk-bridge/action', body: JSON.stringify({ type: 'nope' }) }),
     res,
@@ -421,10 +461,10 @@ test('dismiss 清空待确认计数', async () => {
 
 test('HTTP /action 调整自动回复阈值并持久化', async () => {
   await useFreshHome()
-  const ctx = makeCtx({ rejection: undefined })
+  const ctx = makeCtx()
   const service = new DingTalkBridgeService(ctx, { minConfidence: 0.72 })
   const res = makeRes()
-  await service.dispatchHttp(
+  await dispatch(service, 
     ctx,
     makeReq({
       method: 'POST',
@@ -444,7 +484,7 @@ test('HTTP /action 调整自动回复阈值并持久化', async () => {
 
 test('阈值被限制在 0.3–1 之间', async () => {
   await useFreshHome()
-  const service = new DingTalkBridgeService(makeCtx({ rejection: undefined }), { minConfidence: 0.72 })
+  const service = new DingTalkBridgeService(makeCtx(), { minConfidence: 0.72 })
   await service.handleAction(makeCtx(), { type: 'set-min-confidence', value: 0.05 })
   assert.equal(service.snapshot().minConfidence, 0.3)
   await service.handleAction(makeCtx(), { type: 'set-min-confidence', value: 3 })
@@ -453,10 +493,10 @@ test('阈值被限制在 0.3–1 之间', async () => {
 
 test('GET /action 兜底通道也能设置阈值（POST 被拦时用）', async () => {
   await useFreshHome()
-  const ctx = makeCtx({ rejection: undefined })
+  const ctx = makeCtx()
   const service = new DingTalkBridgeService(ctx, { minConfidence: 0.72 })
   const res = makeRes()
-  await service.dispatchHttp(
+  await dispatch(service, 
     ctx,
     makeReq({ method: 'GET', url: '/api/dingtalk-bridge/action?type=set-min-confidence&value=0.55' }),
     res,
@@ -468,7 +508,7 @@ test('GET /action 兜底通道也能设置阈值（POST 被拦时用）', async 
   assert.equal(service.snapshot().minConfidence, 0.55)
 
   const auto = makeRes()
-  await service.dispatchHttp(
+  await dispatch(service, 
     ctx,
     makeReq({ method: 'GET', url: '/api/dingtalk-bridge/action?type=set-auto-reply&enabled=false' }),
     auto,
@@ -476,22 +516,23 @@ test('GET /action 兜底通道也能设置阈值（POST 被拦时用）', async 
   assert.equal(JSON.parse(auto.body).state.autoReply, false)
 })
 
-test('请求被宿主拒绝时记录状态码与请求信息', async () => {
+test('缺少宿主 Peer 时记录 401 与请求信息', async () => {
   await useFreshHome()
-  const ctx = makeCtx({ rejection: 403 })
-  const service = new DingTalkBridgeService(ctx, {})
+  const service = new DingTalkBridgeService(makeCtx(), {})
   const res = makeRes()
-  await service.dispatchHttp(
-    ctx,
+  await dispatch(
+    service,
+    makeCtx(),
     makeReq({ method: 'POST', url: '/api/dingtalk-bridge/action', body: '{"type":"set-min-confidence"}' }),
     res,
+    null,
   )
-  assert.equal(res.statusCode, 403)
+  assert.equal(res.statusCode, 401)
   const state = service.snapshot()
-  assert.equal(state.lastError.includes('403'), true)
+  assert.equal(state.lastError.includes('401'), true)
   assert.equal(state.requests.length, 1)
-  assert.equal(state.requests[0].status, 403)
-  assert.match(state.requests[0].detail, /site=|origin=|host=/)
+  assert.equal(state.requests[0].status, 401)
+  assert.equal(state.requests[0].detail, 'peer missing')
 })
 
 test('换一条建议只更新建议，不触发自动发送', async () => {
@@ -1021,7 +1062,7 @@ test('GET /media 返回图片字节流', async () => {
   ]
 
   const res = makeRes()
-  await service.dispatchHttp(
+  await dispatch(service, 
     makeCtx(),
     makeReq({ method: 'GET', url: `/api/dingtalk-bridge/media?id=${encodeURIComponent(id)}&i=0` }),
     res,
@@ -1031,7 +1072,7 @@ test('GET /media 返回图片字节流', async () => {
   assert.equal(String(res.headers['content-length']), '12')
 
   const missing = makeRes()
-  await service.dispatchHttp(makeCtx(), makeReq({ method: 'GET', url: '/api/dingtalk-bridge/media?id=nope&i=0' }), missing)
+  await dispatch(service, makeCtx(), makeReq({ method: 'GET', url: '/api/dingtalk-bridge/media?id=nope&i=0' }), missing)
   assert.equal(missing.statusCode, 404)
 })
 
@@ -1060,7 +1101,7 @@ test('GET /icon 返回插件图标 PNG', async () => {
       return this
     },
   }
-  await service.dispatchHttp(makeCtx(), makeReq({ method: 'GET', url: '/api/dingtalk-bridge/icon' }), res)
+  await dispatch(service, makeCtx(), makeReq({ method: 'GET', url: '/api/dingtalk-bridge/icon' }), res)
   assert.equal(captured.statusCode, 200)
   assert.equal(captured.headers['content-type'], 'image/png')
   assert.ok(captured.bytes.length > 1000, `icon bytes ${captured.bytes.length}`)
@@ -1247,7 +1288,7 @@ test('HTTP /action 可以调整上下文窗口并持久化', async () => {
   const service = new DingTalkBridgeService(makeCtx(), { autoSuggest: false, autoReply: false })
 
   const res = makeRes()
-  await service.dispatchHttp(
+  await dispatch(service, 
     makeCtx(),
     makeReq({ method: 'POST', url: '/api/dingtalk-bridge/action', body: JSON.stringify({ type: 'set-window-messages', value: 9 }) }),
     res,
@@ -1263,7 +1304,7 @@ test('HTTP /action 可以调整上下文窗口并持久化', async () => {
 
   // 越界值会被夹到 2–20
   const clampHigh = makeRes()
-  await service.dispatchHttp(
+  await dispatch(service, 
     makeCtx(),
     makeReq({ method: 'POST', url: '/api/dingtalk-bridge/action', body: JSON.stringify({ type: 'set-window-messages', value: 99 }) }),
     clampHigh,
@@ -1271,7 +1312,7 @@ test('HTTP /action 可以调整上下文窗口并持久化', async () => {
   assert.equal(service.config.windowMessages, 20)
 
   const clampLow = makeRes()
-  await service.dispatchHttp(
+  await dispatch(service, 
     makeCtx(),
     makeReq({ method: 'POST', url: '/api/dingtalk-bridge/action', body: JSON.stringify({ type: 'set-window-messages', value: 1 }) }),
     clampLow,
@@ -1281,7 +1322,7 @@ test('HTTP /action 可以调整上下文窗口并持久化', async () => {
   // 调小窗口会立刻裁剪已有窗口
   service.windows.set('dm:x', [1, 2, 3, 4, 5, 6, 7, 8].map((n) => ({ direction: 'in', sender: 'x', text: `m${n}`, at: n, key: `k${n}` })))
   const shrink = makeRes()
-  await service.dispatchHttp(
+  await dispatch(service, 
     makeCtx(),
     makeReq({ method: 'POST', url: '/api/dingtalk-bridge/action', body: JSON.stringify({ type: 'set-window-messages', value: 3 }) }),
     shrink,

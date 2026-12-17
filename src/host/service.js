@@ -21,7 +21,7 @@ import { buildSuggestPrompt, generateSuggestion, formatClock } from './suggest.j
 
 export const ROUTE_PREFIX = '/api/dingtalk-bridge'
 /** 每次改动宿主行为就换个标记：界面与 http-debug.log 都会带上，用来确认「跑的是新代码」。 */
-export const HOST_BUILD = '0.5.2-20261216T1730'
+export const HOST_BUILD = '0.5.3-20261217T1235'
 
 /** 私信（单聊）全部消息。 */
 const O2O_KEY = 'user_im_message_receive_o2o_all'
@@ -2484,8 +2484,8 @@ export class DingTalkBridgeService {
 
   // ---------------------------------------------------------------------- HTTP
 
-  handleHttp(ctx, req, res) {
-    this.dispatchHttp(ctx, req, res).catch((error) => {
+  handleHttp(ctx, req, res, peer) {
+    return this.dispatchHttp(ctx, req, res, peer).catch((error) => {
       try {
         res.writeHead(500, { 'content-type': 'application/json; charset=utf-8' })
         res.end(JSON.stringify({ ok: false, error: String(error?.message || error) }))
@@ -2495,24 +2495,20 @@ export class DingTalkBridgeService {
     })
   }
 
-  async dispatchHttp(ctx, req, res) {
-    const connection = ctx?.get?.('connection')
-    if (!connection || typeof connection.requestRejection !== 'function') {
-      this.sendJson(res, 503, { ok: false, error: 'connection service unavailable' })
-      return
-    }
-    const rejection = connection.requestRejection(req)
-    if (rejection !== undefined) {
-      const status = Number(rejection) || 403
-      const detail = `rejected site=${req.headers?.['sec-fetch-site'] ?? '-'} origin=${req.headers?.origin ?? '-'} host=${req.headers?.host ?? '-'}`
-      this.noteRequest(String(req.method ?? 'GET'), String(req.url ?? '/'), status, detail)
-      this.sendJson(res, status, { ok: false, error: status === 401 ? 'unauthorized' : 'forbidden' })
+  async dispatchHttp(ctx, req, res, peer) {
+    const method = String(req.method ?? 'GET').toUpperCase()
+    // DSH >= 0.2.2-rc.2（含 0.3.x）由 WebServer 按路由策略完成准入校验，
+    // 并把通过校验的存活 Peer 作为末尾参数传给处理器；本插件路由显式声明
+    // auth: 'required'。这里只接受宿主传入的 Peer，不再调用旧版 Connection 校验。
+    if (!peer) {
+      const status = 401
+      this.noteRequest(method, String(req.url ?? '/'), status, 'peer missing')
+      this.sendJson(res, status, { ok: false, error: 'unauthorized' })
       return
     }
 
     const url = new URL(req.url ?? '/', 'http://dsh.internal')
     const path = url.pathname
-    const method = (req.method ?? 'GET').toUpperCase()
 
     if (path === `${ROUTE_PREFIX}/state` && method === 'GET') {
       this.sendJson(res, 200, { ok: true, state: this.snapshot() })

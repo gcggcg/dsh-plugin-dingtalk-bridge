@@ -18,7 +18,6 @@ const waitMs = Number(process.argv[2] ?? 20000)
 
 const ctx = {
   get(name) {
-    if (name === 'connection') return { requestRejection: () => undefined }
     return null
   },
 }
@@ -81,7 +80,7 @@ const res = {
     return this
   },
 }
-await service.dispatchHttp(ctx, { method: 'GET', url: '/api/dingtalk-bridge/state', on() {} }, res)
+await service.dispatchHttp(ctx, { method: 'GET', url: '/api/dingtalk-bridge/state', on() {} }, res, { id: 'smoke-peer' })
 const decoded = JSON.parse(res.body)
 console.log(`[smoke] GET /state -> ${res.statusCode}, ok=${decoded.ok}, messages=${decoded.state.messages.length}`)
 

@@ -30,7 +30,8 @@ export function apply(ctx, config) {
       ctx.webServer.register({
         kind: 'prefix',
         path: ROUTE_PREFIX,
-        handler: (req, res) => service.handleHttp(ctx, req, res),
+        auth: 'required',
+        handler: (req, res, peer) => service.handleHttp(ctx, req, res, peer),
       }),
     'dingtalk-bridge: http routes',
   )

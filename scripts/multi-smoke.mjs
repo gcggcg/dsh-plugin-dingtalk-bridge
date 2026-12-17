@@ -11,7 +11,6 @@ const SELF_DM_CID = 'cidExampleDirectChat000000000000000='
 
 const ctx = {
   get(name) {
-    if (name === 'connection') return { requestRejection: () => undefined }
     return undefined
   },
   effect() {},
